@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "@opencode/plugin";
-import { handleEvent, load, state, type Ctx } from "./coordinator.ts";
+import { handleEvent, load, noteContext, state, type Ctx } from "./coordinator.ts";
 import { readSettings } from "./options.ts";
 import { CHILD_SYSTEM_NOTE, CHILD_TOOLS, PARENT_TOOLS } from "./prompt.ts";
 import { createTools } from "./tools.ts";
@@ -36,7 +36,10 @@ export default {
     const shared = state();
     const settings = readSettings(ctx.options, warn);
     shared.delivery = settings.resultDelivery;
+    shared.keepaliveDelayMs = settings.keepaliveDelayMs;
+    shared.keepaliveMaxPings = settings.keepaliveMaxPings;
     shared.contexts.add(ctx);
+    noteContext(ctx);
     void load(ctx);
 
     const { tools, isChild } = createTools(ctx);

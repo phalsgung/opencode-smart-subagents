@@ -47,6 +47,8 @@ The plugin also registers the `smart-subagents` skill, which tells the model whe
 - `fork_turns`: copies the parent conversation into a new child, either `"all"` or a number of recent user turns. Only user messages and finished assistant text are copied, never tool calls or reasoning.
 - `capability`: narrows the agent's permissions for one child. `read-only` denies edits and shell, `execute` denies edits, `read-write` denies shell, and `all` keeps the agent's permissions. This covers OpenCode's edit, write, patch, and shell tools; tools from MCP servers and other plugins keep the agent's permissions.
 - `isolation: "worktree"`: creates a worktree through OpenCode, using your `worktree.directory` setting, and runs the child inside it on its own branch. The source checkout must be clean, because the worktree starts from `HEAD`.
+- `standby: true`: creates a preloaded standby child in the background instead of starting a task. The `prompt` is reusable preload context; the child uses no tools and only acknowledges readiness, then waits for a later delegation via `subagent_message`. The record keeps a delegated-run count, shown by `subagent_status`. This saves spawn cost, not a live turn: an idle child's next delegation is still a new run.
+- `keepalive: true` (with `standby: true`): the plugin re-pings the standby on a bounded schedule (`keepaliveDelayMs`, default 30000; `keepaliveMaxPings`, default 5) using server-process timers held on shared state, so pings survive plugin-instance unload. Pings use no tools and send no report; a delegation cancels the pending ping. This proves liveness only — each ping is still a model turn, so it costs tokens and context.
 
 ### How reports reach the parent
 

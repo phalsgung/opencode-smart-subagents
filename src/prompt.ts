@@ -10,6 +10,7 @@ export const SUBAGENT_DESCRIPTION = [
   "Foreground (the default) waits for the child and returns its final report. With background=true the call returns at once and the report arrives later as a message; don't poll for it.",
   "A new child sees only its prompt unless fork_turns is set, so state the goal, relevant paths and facts, allowed scope, and the report you expect.",
   "While it works, a child can send you updates and questions. Steer it or answer with subagent_message.",
+  "With standby=true, create a preloaded standby child in the background instead of starting a task: it acknowledges readiness and waits for a later delegation via subagent_message. This saves spawn cost (session, agent, and model are already set up); the child's turn still ends when it goes idle. With keepalive=true (standby only), the plugin re-pings the standby on a bounded schedule to prove liveness; pings send no report and are cancelled when a task is delegated.",
 ].join("\n");
 
 export const BATCH_DESCRIPTION =
@@ -21,6 +22,10 @@ export const PARAM = {
   prompt: "Complete task: goal, context, paths, scope, and the report you expect.",
   sessionID: "Continue this child session instead of starting a new one. A running child takes the prompt mid-run.",
   background: "Return at once; the report arrives later as a message. Default false.",
+  standby:
+    "Create a preloaded standby child in the background, to be delegated later with subagent_message. The prompt is reusable preload context, not a task: the child uses no tools and only acknowledges readiness. Default false.",
+  keepalive:
+    "Re-ping a standby child on a bounded schedule (plugin options keepaliveDelayMs, keepaliveMaxPings) to prove liveness. Pings use no tools and send no report; a delegation cancels the pending ping. Standby only. Default false.",
   model:
     'Set only when the user asks for a specific model. Written as "providerID/modelID" or "providerID/modelID#variant". Default: the agent\'s model, otherwise yours.',
   forkTurns:
@@ -101,6 +106,40 @@ export function backgroundStarted(id: string, agent: string, worktree?: string) 
   return [
     `Started subagent ${id} (${agent}${worktree ? `, worktree ${worktree}` : ""}) in the background.`,
     "Its report will arrive as a message. Continue independent work or end your turn; don't poll for it or duplicate its work.",
+  ].join("\n");
+}
+
+/** First prompt of a standby child: preload reusable context, then wait for delegation without using tools. */
+export function standbyPrompt(preload: string) {
+  return [
+    "You are a standby subagent. Do not use any tools and do not act on anything yet.",
+    "Keep the reusable context below loaded. A delegation will arrive later as a follow-up message with fresh state; do the work then.",
+    "Acknowledge readiness only, in this exact shape:",
+    "status: standby",
+    "ready: true",
+    "tools_used: none",
+    "awaiting: task + fresh state via follow-up",
+    "",
+    preload,
+  ].join("\n");
+}
+
+/** Keepalive ping for a standby child: no tools, acknowledge only; the plugin suppresses the resulting report. */
+export function keepalivePingPrompt() {
+  return [
+    "Keepalive ping. Do not use any tools and do not act on anything yet.",
+    "Acknowledge only, in this exact shape:",
+    "status: standby",
+    "ready: true",
+    "keepalive: true",
+    "awaiting: task + fresh state via follow-up",
+  ].join("\n");
+}
+
+export function standbyStarted(id: string, agent: string, worktree?: string) {
+  return [
+    `Created standby subagent ${id} (${agent}${worktree ? `, worktree ${worktree}` : ""}) in the background.`,
+    "Its readiness acknowledgement will arrive as a message. Delegate later with subagent_message; don't poll for it.",
   ].join("\n");
 }
 

@@ -14,6 +14,8 @@ Delegate only when the user explicitly asks for it. Task size or convenience is 
 ## Choose the operation
 
 - `subagent` starts one child. Foreground, the default, waits and returns the child's report; use it for a short task whose answer you need before going on. `background: true` returns at once; use it for work that can run while you do something else.
+- `subagent` with `standby: true` creates a preloaded standby child in the background: the prompt is reusable context, the child uses no tools and only acknowledges readiness, then waits. Delegate later with `subagent_message`, which skips spawn cost (session, agent, and model are already set up) but is still a new turn once the child is idle. Retire a standby after a few delegated runs and create a fresh one, so its history stays limited.
+- `subagent` with `standby: true` and `keepalive: true` also re-pings the standby on a bounded schedule (plugin options `keepaliveDelayMs`, `keepaliveMaxPings`): no-tools pings that send no report and are cancelled when a task is delegated. Use it only when liveness matters; each ping costs a model turn and context.
 - `subagent_batch` starts several independent background children. Either all of them start or none do.
 - `subagent_message` steers a running child, answers a child's question, or gives an idle child its next task. Use it instead of starting a duplicate.
 - To continue a finished child in the foreground, or with a different agent or model, call `subagent` with its `sessionID`. The child keeps its full session history.

@@ -1,5 +1,5 @@
 import { CAPABILITIES, childRules, isCapability, type Capability } from "./capability.ts";
-import { children, load, save, settle, state, watch, type ChildRecord, type Ctx } from "./coordinator.ts";
+import { cancelKeepalive, children, load, save, settle, state, watch, type ChildRecord, type Ctx } from "./coordinator.ts";
 import { buildChildPrompt, forkTranscript, latestReport, parseForkTurns, type ContextMessage } from "./messages.ts";
 import { parseModelRef, type ModelRef } from "./options.ts";
 import * as text from "./prompt.ts";
@@ -21,6 +21,8 @@ const spawnFields = {
   fork_turns: str(text.PARAM.forkTurns),
   isolation: { type: "string", enum: ISOLATIONS, description: text.PARAM.isolation },
   capability: { type: "string", enum: CAPABILITIES, description: text.PARAM.capability },
+  standby: { type: "boolean", description: text.PARAM.standby },
+  keepalive: { type: "boolean", description: text.PARAM.keepalive },
 } as const;
 
 interface SpawnSpec {
@@ -31,6 +33,8 @@ interface SpawnSpec {
   fork_turns?: string;
   isolation?: (typeof ISOLATIONS)[number];
   capability?: Capability;
+  standby?: boolean;
+  keepalive?: boolean;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -46,6 +50,9 @@ function readSpec(value: unknown): SpawnSpec {
   if (isolation && isolation !== "none" && isolation !== "worktree") throw new Error('isolation must be "none" or "worktree".');
   const capability = optionalString(value.capability);
   if (capability && !isCapability(capability)) throw new Error(`capability must be one of ${CAPABILITIES.join(", ")}.`);
+  if (value.standby !== undefined && typeof value.standby !== "boolean") throw new Error("standby must be a boolean.");
+  if (value.keepalive !== undefined && typeof value.keepalive !== "boolean") throw new Error("keepalive must be a boolean.");
+  if (value.keepalive === true && value.standby !== true) throw new Error("keepalive only applies with standby: true.");
   return {
     agent,
     description,
@@ -54,6 +61,8 @@ function readSpec(value: unknown): SpawnSpec {
     fork_turns: optionalString(value.fork_turns),
     isolation: isolation as SpawnSpec["isolation"],
     capability: capability as Capability | undefined,
+    standby: value.standby === true ? true : undefined,
+    keepalive: value.keepalive === true ? true : undefined,
   };
 }
 
@@ -188,11 +197,13 @@ export function createTools(ctx: Ctx) {
       description: spec.description,
       status: "running",
       ...(worktree ? { worktree } : {}),
+      ...(spec.standby ? { standby: true, runs: 0 } : {}),
+      ...(spec.keepalive ? { keepalive: true, keepalivePings: 0, keepaliveMax: state().keepaliveMaxPings } : {}),
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
     await save(ctx, record);
-    const prompt = buildChildPrompt({ prefix: text.CHILD_PROMPT_PREFIX, task: spec.prompt, transcript });
+    const prompt = buildChildPrompt({ prefix: text.CHILD_PROMPT_PREFIX, task: spec.standby ? text.standbyPrompt(spec.prompt) : spec.prompt, transcript });
     return { record, prompt, model };
   }
 
@@ -227,7 +238,7 @@ export function createTools(ctx: Ctx) {
   }
 
   /** Sends a prompt to a child and either waits for it or starts its completion watcher. */
-  async function run(record: ChildRecord, prompt: string, background: boolean, signal: AbortSignal) {
+  async function run(record: ChildRecord, prompt: string, background: boolean, signal: AbortSignal, standby = false) {
     const shared = state();
     if (!background) shared.foreground.add(record.id);
     try {
@@ -240,15 +251,20 @@ export function createTools(ctx: Ctx) {
     }
     if (background) {
       watch(ctx, record.id);
-      return { content: text.backgroundStarted(record.id, record.agent, record.worktree?.path), metadata: { sessionID: record.id, status: "running" } };
+      return {
+        content: standby ? text.standbyStarted(record.id, record.agent, record.worktree?.path) : text.backgroundStarted(record.id, record.agent, record.worktree?.path),
+        metadata: { sessionID: record.id, status: "running" },
+      };
     }
     return waitForeground(record, signal);
   }
 
   /** Steers a running child, answers its question, or starts its next turn; its watcher sends the next report. */
   async function steer(record: ChildRecord, body: string) {
+    cancelKeepalive(record.id);
     record.status = "running";
     record.question = undefined;
+    if (record.standby) record.runs = (record.runs ?? 0) + 1;
     await save(ctx, record);
     await ctx.session.prompt({ sessionID: record.id, text: body, delivery: "steer" });
     watch(ctx, record.id);
@@ -274,6 +290,7 @@ export function createTools(ctx: Ctx) {
       const continueID = optionalString((input as { sessionID?: unknown }).sessionID);
       await context.progress({ status: "running" });
 
+      if (continueID && spec.standby) throw new Error("standby only applies when starting a new subagent.");
       if (continueID) {
         const record = await ownChild(continueID, parent.id);
         if (record.status === "running") {
@@ -283,6 +300,7 @@ export function createTools(ctx: Ctx) {
           await steer(record, spec.prompt);
           return { content: text.steered("Steered", record.id), metadata: { sessionID: record.id, status: "running" } };
         }
+        cancelKeepalive(record.id);
         const agent = await resolveAgent(spec.agent);
         await assertAllowed(context, agent.id);
         const model = spec.model ? await resolveModel(spec.model) : agent.id !== record.agent ? agent.model : undefined;
@@ -291,6 +309,7 @@ export function createTools(ctx: Ctx) {
         record.agent = agent.id;
         record.status = "running";
         record.question = undefined;
+        if (record.standby) record.runs = (record.runs ?? 0) + 1;
         await save(ctx, record);
         await context.progress({ sessionID: record.id, status: "running" });
         return run(record, spec.prompt, background, context.signal);
@@ -299,7 +318,7 @@ export function createTools(ctx: Ctx) {
       const prepared = await prepare(context, spec);
       const { record, prompt } = await create(parent, prepared);
       await context.progress({ sessionID: record.id, status: "running" });
-      return run(record, prompt, background, context.signal);
+      return run(record, prompt, spec.standby ? true : background, context.signal, spec.standby === true);
     },
   };
 
@@ -390,7 +409,7 @@ export function createTools(ctx: Ctx) {
       const lines: string[] = [];
       for (const record of list) {
         const minutes = Math.max(0, Math.round((now - record.createdAt) / 60_000));
-        lines.push(`- ${record.id} (${record.agent}) ${record.status}, started ${minutes}m ago: ${record.description}${record.worktree ? ` [worktree ${record.worktree.path}]` : ""}`);
+        lines.push(`- ${record.id} (${record.agent}) ${record.status}, started ${minutes}m ago: ${record.description}${record.worktree ? ` [worktree ${record.worktree.path}]` : ""}${record.standby ? ` [standby, ${record.runs ?? 0} delegated run(s)]` : ""}${record.keepalive ? ` [keepalive, ${record.keepalivePings ?? 0}/${record.keepaliveMax ?? state().keepaliveMaxPings} pings]` : ""}`);
         if (record.question) lines.push(`  Question: ${record.question}`);
         if (named.includes(record.id)) {
           const messages = (await ctx.session.context({ sessionID: record.id })) as ContextMessage[];
@@ -419,16 +438,16 @@ export function createTools(ctx: Ctx) {
       for (const id of ids) {
         if (typeof id !== "string") continue;
         const record = await ownChild(id, parent.id);
-        if (record.status !== "running" && record.status !== "waiting") {
-          lines.push(`${id}: not running (${record.status}).`);
-          continue;
+        cancelKeepalive(id);
+        // Stopping is permanent: disable keepalive and mark cancelled so an in-flight
+        // watch or a restart's load() cannot re-arm a ping for this child.
+        if (record.keepalive) record.keepalive = false;
+        if (record.status === "running" || record.status === "waiting") {
+          await ctx.session.interrupt({ sessionID: id });
         }
-        await ctx.session.interrupt({ sessionID: id });
-        if (record.status === "waiting") {
-          record.status = "cancelled";
-          record.question = undefined;
-          await save(ctx, record);
-        }
+        record.status = "cancelled";
+        record.question = undefined;
+        await save(ctx, record);
         lines.push(`${id}: stopped.`);
       }
       return { content: lines.join("\n") };
@@ -572,6 +591,7 @@ export function createTools(ctx: Ctx) {
       if (typeof sessionID !== "string" || typeof body !== "string" || !body.trim()) throw new Error("sessionID and message are required.");
       const peer = state().records.get(sessionID);
       if (!peer || peer.parentID !== record.parentID || peer.id === record.id) throw new Error(`Session ${sessionID} is not one of your peers.`);
+      cancelKeepalive(peer.id);
       if (peer.status !== "running") {
         peer.status = "running";
         peer.question = undefined;

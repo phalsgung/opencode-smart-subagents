@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin";
 import { latestError, latestReport, type ContextMessage } from "./messages.ts";
 import type { Delivery } from "./options.ts";
-import { NO_TEXT, resultMessage, type ResultState } from "./prompt.ts";
+import { keepalivePingPrompt, NO_TEXT, resultMessage, type ResultState } from "./prompt.ts";
 import type { WorktreeInfo } from "./worktree.ts";
 
 export type Ctx = Plugin.Context;
@@ -16,6 +16,16 @@ export interface ChildRecord {
   /** The question a waiting child asked its parent. */
   question?: string;
   worktree?: WorktreeInfo;
+  /** True when the child was created as a preloaded standby, to be delegated later. */
+  standby?: boolean;
+  /** Delegated tasks sent to a standby child, excluding its initial readiness acknowledgement. */
+  runs?: number;
+  /** True when the plugin re-pings this standby on a bounded schedule to prove liveness. */
+  keepalive?: boolean;
+  /** Keepalive pings sent so far, excluding the initial readiness acknowledgement. */
+  keepalivePings?: number;
+  /** Maximum keepalive pings before the loop stops. */
+  keepaliveMax?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -36,6 +46,16 @@ interface State {
   delivery: Delivery;
   /** Event IDs already handled, so each instance's event stream doesn't repeat work. */
   seenEvents: Set<string>;
+  /** Children whose current run is a keepalive ping; their completion sends no report. */
+  pinging: Set<string>;
+  /** Pending keepalive timers, keyed by child. Held here, not in a plugin instance, so they survive instance unload. */
+  keepalive: Map<string, { timer: ReturnType<typeof setTimeout>; generation: number }>;
+  /** Most recent plugin context, kept so keepalive timers can prompt after their own instance unloaded. */
+  lastCtx?: Ctx;
+  /** Delay between keepalive pings. */
+  keepaliveDelayMs: number;
+  /** Maximum keepalive pings per standby child. */
+  keepaliveMaxPings: number;
 }
 
 /**
@@ -54,6 +74,10 @@ export function state(): State {
     contexts: new Set(),
     delivery: "steer",
     seenEvents: new Set(),
+    pinging: new Set(),
+    keepalive: new Map(),
+    keepaliveDelayMs: 30_000,
+    keepaliveMaxPings: 5,
   };
   return globalState[KEY]!;
 }
@@ -79,7 +103,10 @@ export function load(ctx: Ctx): Promise<void> {
       }
       after = page.next;
     } while (after);
-    for (const record of shared.records.values()) if (record.status === "running") watch(ctx, record.id);
+    for (const record of shared.records.values()) {
+      if (record.status === "running") watch(ctx, record.id);
+      else if (record.standby && record.keepalive && record.status === "completed") armKeepalive(ctx, record);
+    }
   })().catch((error) => {
     shared.loading = undefined;
     warn(`could not load stored subagents: ${String(error)}`);
@@ -93,6 +120,63 @@ function liveContext(preferred: Ctx): Ctx | undefined {
   const contexts = state().contexts;
   if (contexts.has(preferred)) return preferred;
   return contexts.values().next().value;
+}
+
+/** Remembers the most recent plugin context on shared state, so keepalive timers can prompt after their instance unloaded. */
+export function noteContext(ctx: Ctx) {
+  state().lastCtx = ctx;
+}
+
+function pingContext(preferred: Ctx | undefined): Ctx | undefined {
+  return (preferred ? liveContext(preferred) : undefined) ?? state().lastCtx;
+}
+
+/** Stops any pending keepalive ping for a child; called before delegating or stopping it. */
+export function cancelKeepalive(id: string) {
+  const shared = state();
+  const pending = shared.keepalive.get(id);
+  if (pending) clearTimeout(pending.timer);
+  shared.keepalive.delete(id);
+  shared.pinging.delete(id);
+}
+
+/** Schedules the next keepalive ping for a standby child, up to its bound. The timer lives on shared state, not in a plugin instance. */
+export function armKeepalive(ctx: Ctx, record: ChildRecord) {
+  const shared = state();
+  if (!record.standby || !record.keepalive) return;
+  cancelKeepalive(record.id);
+  if ((record.keepalivePings ?? 0) >= (record.keepaliveMax ?? shared.keepaliveMaxPings)) return;
+  const generation = (shared.keepalive.get(record.id)?.generation ?? 0) + 1;
+  const timer = setTimeout(() => {
+    if (shared.keepalive.get(record.id)?.generation !== generation) return;
+    void fireKeepalive(record.id);
+  }, shared.keepaliveDelayMs);
+  shared.keepalive.set(record.id, { timer, generation });
+}
+
+/** Sends one keepalive ping: a no-tools prompt whose completion sends no report. */
+async function fireKeepalive(id: string) {
+  const shared = state();
+  const record = shared.records.get(id);
+  if (!record || !record.standby || !record.keepalive) return;
+  if ((record.keepalivePings ?? 0) >= (record.keepaliveMax ?? shared.keepaliveMaxPings)) return;
+  const ctx = pingContext(undefined);
+  if (!ctx) {
+    warn(`no context available for keepalive ping ${id}`);
+    return;
+  }
+  shared.pinging.add(id);
+  record.keepalivePings = (record.keepalivePings ?? 0) + 1;
+  record.status = "running";
+  await save(ctx, record);
+  try {
+    await ctx.session.prompt({ sessionID: id, text: keepalivePingPrompt() });
+  } catch (error) {
+    cancelKeepalive(id);
+    warn(`keepalive ping failed for ${id}: ${String(error)}`);
+    return;
+  }
+  watch(ctx, id);
 }
 
 /** The final report and outcome of a child's last run, read once it is idle. */
@@ -159,7 +243,16 @@ export function watch(ctx: Ctx, id: string) {
     shared.watching.delete(id);
     const record = shared.records.get(id);
     if (!record || record.status !== "running" || shared.foreground.has(id)) return;
+    if (shared.pinging.has(id)) {
+      // A keepalive ping: no report. Mark it complete and re-arm, or stop at the bound.
+      shared.pinging.delete(id);
+      record.status = "completed";
+      await save(liveContext(current!) ?? current!, record).catch(() => undefined);
+      if (record.standby && record.keepalive) armKeepalive(liveContext(current!) ?? current!, record);
+      return;
+    }
     await deliver(liveContext(current!) ?? current!, record);
+    if (record.standby && record.keepalive) armKeepalive(liveContext(current!) ?? current!, record);
   })().catch((error) => {
     shared.watching.delete(id);
     warn(`could not report subagent ${id}: ${String(error)}`);

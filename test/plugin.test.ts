@@ -34,8 +34,14 @@ function resetState() {
   shared.foreground.clear();
   shared.contexts.clear();
   shared.seenEvents.clear();
+  shared.pinging.clear();
+  for (const entry of shared.keepalive.values()) clearTimeout(entry.timer);
+  shared.keepalive.clear();
+  shared.lastCtx = undefined;
   shared.loading = undefined;
   shared.delivery = "steer";
+  shared.keepaliveDelayMs = 30_000;
+  shared.keepaliveMaxPings = 5;
 }
 
 interface FakeSession {
@@ -198,12 +204,13 @@ async function setupPlugin(fake: ReturnType<typeof fakeContext>, options: Record
 
 test("readSettings uses defaults and reports invalid values", () => {
   const warnings: string[] = [];
-  assert.deepEqual(readSettings(undefined, (message) => warnings.push(message)), { resultDelivery: "steer" });
-  assert.deepEqual(readSettings({ resultDelivery: "queue" }, (message) => warnings.push(message)), { resultDelivery: "queue" });
+  assert.deepEqual(readSettings(undefined, (message) => warnings.push(message)), { resultDelivery: "steer", keepaliveDelayMs: 30_000, keepaliveMaxPings: 5 });
+  assert.deepEqual(readSettings({ resultDelivery: "queue" }, (message) => warnings.push(message)), { resultDelivery: "queue", keepaliveDelayMs: 30_000, keepaliveMaxPings: 5 });
   assert.equal(warnings.length, 0);
   const settings = readSettings({ resultDelivery: "later" }, (message) => warnings.push(message));
-  assert.deepEqual(settings, { resultDelivery: "steer" });
+  assert.deepEqual(settings, { resultDelivery: "steer", keepaliveDelayMs: 30_000, keepaliveMaxPings: 5 });
   assert.equal(warnings.length, 1);
+  assert.equal(readSettings({ keepaliveDelayMs: -1, keepaliveMaxPings: 1.5 }, () => undefined).keepaliveMaxPings, 5);
 });
 
 test("parseModelRef keeps slashes in the model ID and reads the variant", () => {
@@ -400,6 +407,95 @@ test("a background subagent reports to its parent, and a child cannot start suba
     /cannot start or manage subagents/,
   );
   await assert.rejects(tool("subagent").execute({ agent: "build", description: "x", prompt: "x" }, toolContext("ses_parent")), /cannot run as a subagent/);
+  if (typeof cleanup === "function") await cleanup();
+});
+
+test("a standby subagent preloads without tools, then delegates with a run count", async () => {
+  resetState();
+  const fake = fakeContext();
+  fake.addSession({ id: "ses_parent" });
+  const { tool, cleanup } = await setupPlugin(fake);
+
+  const started = await tool("subagent").execute(
+    { agent: "general", description: "standby worker", prompt: "Reusable context: use the template, verify from evidence.", standby: true },
+    toolContext("ses_parent"),
+  );
+  assert.deepEqual(started.metadata, { sessionID: "ses_child1", status: "running" });
+  assert.match(started.content, /Created standby subagent ses_child1/);
+  assert.match(fake.prompts[0]!.text, /standby subagent.*Do not use any tools[\s\S]*Reusable context: use the template/);
+  await until(() => fake.synthetic.length === 1, "readiness report");
+  assert.equal(state().records.get("ses_child1")!.standby, true);
+  assert.equal(state().records.get("ses_child1")!.runs, 0);
+
+  await tool("subagent_message").execute({ sessionID: "ses_child1", message: "Now do the delegated task." }, toolContext("ses_parent"));
+  assert.equal(fake.prompts.at(-1)!.text, "Now do the delegated task.");
+  assert.equal(state().records.get("ses_child1")!.runs, 1);
+  await until(() => fake.synthetic.length === 2, "delegated report");
+
+  const listed = await tool("subagent_status").execute({ sessionIDs: ["ses_child1"] }, toolContext("ses_parent"));
+  assert.match(listed.content, /\[standby, 1 delegated run\(s\)\]/);
+  await assert.rejects(
+    tool("subagent").execute({ agent: "general", description: "x", prompt: "x", sessionID: "ses_child1", standby: true }, toolContext("ses_parent")),
+    /standby only applies/,
+  );
+  if (typeof cleanup === "function") await cleanup();
+});
+
+test("a keepalive standby pings without reporting, then stops at the bound", async () => {
+  resetState();
+  const fake = fakeContext();
+  fake.addSession({ id: "ses_parent" });
+  const { tool, cleanup } = await setupPlugin(fake, { keepaliveDelayMs: 20, keepaliveMaxPings: 2 });
+
+  await tool("subagent").execute(
+    { agent: "general", description: "keepalive worker", prompt: "Reusable context.", standby: true, keepalive: true },
+    toolContext("ses_parent"),
+  );
+  await until(() => fake.synthetic.length === 1, "readiness report");
+  assert.equal(state().records.get("ses_child1")!.keepalive, true);
+  assert.equal(state().records.get("ses_child1")!.keepalivePings, 0);
+  assert.equal(state().records.get("ses_child1")!.keepaliveMax, 2);
+
+  await until(() => state().records.get("ses_child1")!.keepalivePings === 2, "keepalive pings");
+  await until(() => state().keepalive.size === 0 && !state().pinging.has("ses_child1"), "last ping settled");
+  assert.equal(fake.synthetic.length, 1, "keepalive pings send no report");
+  assert.match(fake.prompts[1]!.text, /Keepalive ping/);
+  assert.match(fake.prompts[2]!.text, /Keepalive ping/);
+
+  await tool("subagent_message").execute({ sessionID: "ses_child1", message: "Do the delegated task." }, toolContext("ses_parent"));
+  assert.equal(state().records.get("ses_child1")!.runs, 1);
+  await until(() => fake.synthetic.length === 2, "delegated report");
+  const listed = await tool("subagent_status").execute({ sessionIDs: ["ses_child1"] }, toolContext("ses_parent"));
+  assert.match(listed.content, /\[keepalive, 2\/2 pings\]/);
+  await assert.rejects(
+    tool("subagent").execute({ agent: "general", description: "x", prompt: "x", keepalive: true }, toolContext("ses_parent")),
+    /keepalive only applies with standby/,
+  );
+  if (typeof cleanup === "function") await cleanup();
+});
+
+test("stopping an idle keepalive standby permanently disables its pings", async () => {
+  resetState();
+  const fake = fakeContext();
+  fake.addSession({ id: "ses_parent" });
+  const { tool, cleanup } = await setupPlugin(fake, { keepaliveDelayMs: 20, keepaliveMaxPings: 5 });
+
+  await tool("subagent").execute(
+    { agent: "general", description: "keepalive worker", prompt: "Reusable context.", standby: true, keepalive: true },
+    toolContext("ses_parent"),
+  );
+  await until(() => fake.synthetic.length === 1, "readiness report");
+  assert.equal(state().records.get("ses_child1")!.keepalive, true);
+
+  const stopped = await tool("subagent_stop").execute({ sessionIDs: ["ses_child1"] }, toolContext("ses_parent"));
+  assert.match(stopped.content, /ses_child1: stopped\./);
+  assert.equal(state().records.get("ses_child1")!.keepalive, false);
+  assert.equal(state().records.get("ses_child1")!.status, "cancelled");
+  assert.equal(state().keepalive.size, 0);
+
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(fake.prompts.length, 1, "no keepalive ping after stop");
+  assert.equal(state().keepalive.size, 0);
   if (typeof cleanup === "function") await cleanup();
 });
 

@@ -45,6 +45,10 @@ A child that called `ask_parent` is `waiting`. Its turn ends, but the watcher se
 
 A foreground call marks the child in `foreground`, waits for it directly, and returns the report as its tool result. Watchers and `ask_parent` skip foreground children, so nothing is reported twice. If the child asks a question, the call returns the question and the child becomes a background child.
 
+A `standby: true` spawn creates the child with a preload prompt and marks the record `standby` with a delegated-run count. It goes through the same background path and reports its readiness acknowledgement, then waits. Delegating later uses the existing `subagent_message` / continue paths, which skip session creation and agent/model setup; the child's turn still ends when it goes idle, so this saves spawn cost, not a live model turn.
+
+A `keepalive: true` standby (standby only) adds a bounded liveness loop. After each completion, `armKeepalive` schedules a ping on a `setTimeout` stored in shared `globalThis` state, not in a plugin instance, and `noteContext` keeps the most recent `Ctx` there so the ping can prompt after its own instance unloaded. A ping marks the run in `pinging`, so the watcher suppresses its report and re-arms instead of delivering; after `keepaliveMaxPings` the loop stops. `steer`, `stop`, and peer messages call `cancelKeepalive` first, so a task never races a pending ping. `stop` also permanently disables keepalive (clears the flag and marks the child cancelled), so an in-flight watcher or a restart's `load()` cannot re-arm a ping for a stopped child. Pings are still model turns: they prove liveness, not warmth.
+
 Any run of a known child that the plugin did not start, such as a user typing into the child's session, raises `session.execution.started`; the event handler starts a watcher for it. Every instance receives every event, so handled event IDs are remembered for deduplication.
 
 ### Choosing tools per session
